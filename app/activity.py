@@ -341,7 +341,7 @@ def resolve_names(path: str = None, limit: int = 120):
     try:
         since = _hour(_now() - timedelta(hours=6))
         todo = [h for (h,) in conn.execute(
-            "SELECT DISTINCT host FROM sites WHERE hour >= ? AND host NOT IN (SELECT ip FROM names) "
+            "SELECT DISTINCT host FROM sites WHERE hour >= ? AND host NOT IN (SELECT ip FROM names) LIMIT ?",
             (since, limit * 4)) if _is_ip(h)][:limit]
         if not todo:
             return
