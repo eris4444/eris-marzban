@@ -1,0 +1,590 @@
+"""User activity log (USER_ACTIVITY_LOG): per user, hourly upload/download, the sites and
+addresses connected to, the IPs connected from, and the apps that fetched the subscription.
+
+Everything lives in its own SQLite file (USER_ACTIVITY_DB), so the panel's database never
+changes; new counts are written every minute and rows older than USER_ACTIVITY_DAYS are deleted
+every hour (the API never shows rows past the retention either). Sites and IPs come from the
+access log lines Xray already prints (main core and nodes, the same stream as the dashboard's
+log viewer); nothing is written to disk but the hourly counts.
+"""
+import ipaddress
+import logging
+import re
+import sqlite3
+import threading
+import time
+from collections import defaultdict
+from datetime import datetime, timedelta
+from typing import Dict, Optional, Tuple
+
+from config import USER_ACTIVITY_DAYS, USER_ACTIVITY_DB, USER_ACTIVITY_LOG
+
+logger = logging.getLogger("uvicorn.error")
+
+ENABLED = USER_ACTIVITY_LOG
+MAIN_CORE = 0  # node_id used for the panel's own core
+
+_lock = threading.Lock()
+_traffic: Dict[Tuple[str, int, int], list] = defaultdict(lambda: [0, 0])       # (hour, uid, node) -> [up, down]
+_sites: Dict[Tuple[str, int, int, str], int] = defaultdict(int)               # (hour, uid, node, host) -> connections
+_ips: Dict[Tuple[int, str, int], list] = {}                                   # (uid, ip, node) -> [first, last, connections]
+_clients: Dict[Tuple[int, str, str], list] = {}                               # (uid, ua, ip) -> [first, last, count]
+_recent: Dict[int, Dict[str, list]] = defaultdict(dict)                      # uid -> host -> [last, connections] (memory only)
+NOW_MINUTES = 5    # "using right now" = seen in the last minutes
+RECENT_KEEP = 10   # minutes kept in memory for that
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS traffic (hour TEXT, user_id INTEGER, node_id INTEGER, up INTEGER, down INTEGER,
+    PRIMARY KEY (hour, user_id, node_id));
+CREATE TABLE IF NOT EXISTS sites (hour TEXT, user_id INTEGER, node_id INTEGER, host TEXT, conns INTEGER,
+    PRIMARY KEY (hour, user_id, node_id, host));
+CREATE TABLE IF NOT EXISTS ips (user_id INTEGER, ip TEXT, node_id INTEGER, first_seen TEXT, last_seen TEXT,
+    conns INTEGER, PRIMARY KEY (user_id, ip, node_id));
+CREATE TABLE IF NOT EXISTS clients (user_id INTEGER, user_agent TEXT, ip TEXT, first_seen TEXT, last_seen TEXT,
+    count INTEGER, PRIMARY KEY (user_id, user_agent, ip));
+CREATE TABLE IF NOT EXISTS names (ip TEXT PRIMARY KEY, name TEXT, checked TEXT);
+CREATE INDEX IF NOT EXISTS sites_user ON sites (user_id, hour);
+CREATE INDEX IF NOT EXISTS traffic_user ON traffic (user_id, hour);
+"""
+
+# 2026/12/17 13:00:01.123456 from 1.2.3.4:5555 accepted tcp:www.google.com:443 [VLESS_WS_443 >> DIRECT] email: 13.bob
+ACCESS_RE = re.compile(
+    r"\bfrom (?:(?:tcp|udp):)?(?P<src>\S+) accepted "
+    r"(?:(?:tcp|udp):)?(?P<dst>\S+) \[[^\]]*\] email: (?P<uid>\d+)\."
+)
+
+
+def _now() -> datetime:
+    return datetime.utcnow()
+
+
+def _hour(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%d %H:00")
+
+
+def _split_host_port(value: str) -> Tuple[str, str]:
+    """'1.2.3.4:55' / '[2001:db8::1]:443' / 'example.com:443' -> (host, port)."""
+    if value.startswith("["):
+        host, _, rest = value[1:].partition("]")
+        return host, rest.lstrip(":")
+    host, sep, port = value.rpartition(":")
+    if not sep:
+        return value, ""
+    if ":" in host:  # bare IPv6 without brackets
+        return value, ""
+    return host, port
+
+
+def parse_access_line(line: str) -> Optional[dict]:
+    m = ACCESS_RE.search(line)
+    if not m:
+        return None
+    src, _ = _split_host_port(m.group("src"))
+    dst, port = _split_host_port(m.group("dst"))
+    return {"uid": int(m.group("uid")), "ip": src, "host": dst.lower().rstrip("."), "port": port}
+
+
+def add_access_lines(node_id: int, text: str, now: Optional[datetime] = None):
+    """Feed raw log text (one or many lines) from one core."""
+    now = now or _now()
+    hour, stamp = _hour(now), now.isoformat(timespec="seconds")
+    with _lock:
+        for line in text.splitlines():
+            if " accepted " not in line:
+                continue
+            item = parse_access_line(line)
+            if not item:
+                continue
+            uid = item["uid"]
+            if item["host"]:
+                _sites[(hour, uid, node_id, item["host"])] += 1
+                recent = _recent[uid].get(item["host"])
+                if recent:
+                    recent[0] = now
+                    recent[1] += 1
+                else:
+                    _recent[uid][item["host"]] = [now, 1]
+            if item["ip"]:
+                key = (uid, item["ip"], node_id)
+                rec = _ips.get(key)
+                if rec:
+                    rec[1] = stamp
+                    rec[2] += 1
+                else:
+                    _ips[key] = [stamp, stamp, 1]
+
+
+def add_traffic(links_by_node: dict, now: Optional[datetime] = None):
+    """links_by_node: {node_id or None: {uid: [up, down]}} (real bytes, no coefficient)."""
+    hour = _hour(now or _now())
+    with _lock:
+        for node_id, links in links_by_node.items():
+            for uid, (up, down) in links.items():
+                if up or down:
+                    rec = _traffic[(hour, int(uid), node_id or MAIN_CORE)]
+                    rec[0] += up
+                    rec[1] += down
+
+
+def client_ip(request) -> str:
+    headers = request.headers
+    for name in ("cf-connecting-ip", "ar-real-ip", "x-real-ip"):
+        if headers.get(name):
+            return headers[name].strip()
+    if headers.get("x-forwarded-for"):
+        return headers["x-forwarded-for"].split(",")[0].strip()
+    return request.client.host if request.client else ""
+
+
+def add_sub_fetch(user_id: int, user_agent: str, ip: str, now: Optional[datetime] = None):
+    if not ENABLED:
+        return
+    stamp = (now or _now()).isoformat(timespec="seconds")
+    key = (int(user_id), (user_agent or "")[:300], ip or "")
+    with _lock:
+        rec = _clients.get(key)
+        if rec:
+            rec[1] = stamp
+            rec[2] += 1
+        else:
+            _clients[key] = [stamp, stamp, 1]
+
+
+def connect(path: str = None) -> sqlite3.Connection:
+    conn = sqlite3.connect(path or USER_ACTIVITY_DB, timeout=15, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def flush(path: str = None, now: Optional[datetime] = None, purge: bool = False):
+    """Write what was gathered since the last flush; with `purge` also delete rows past the retention."""
+    with _lock:
+        traffic, sites, ips, clients = dict(_traffic), dict(_sites), dict(_ips), dict(_clients)
+        _traffic.clear(), _sites.clear(), _ips.clear(), _clients.clear()
+        now = now or _now()
+        old = now - timedelta(minutes=RECENT_KEEP)
+        for uid in list(_recent):
+            hosts = _recent[uid]
+            for host in [h for h, v in hosts.items() if v[0] < old]:
+                del hosts[host]
+            if not hosts:
+                del _recent[uid]
+    cutoff = now - timedelta(days=USER_ACTIVITY_DAYS)
+    conn = connect(path)
+    try:
+        with conn:
+            conn.executemany(
+                "INSERT INTO traffic VALUES (?,?,?,?,?) ON CONFLICT(hour, user_id, node_id) "
+                "DO UPDATE SET up = up + excluded.up, down = down + excluded.down",
+                [(h, u, n, v[0], v[1]) for (h, u, n), v in traffic.items()])
+            conn.executemany(
+                "INSERT INTO sites VALUES (?,?,?,?,?) ON CONFLICT(hour, user_id, node_id, host) "
+                "DO UPDATE SET conns = conns + excluded.conns",
+                [(h, u, n, s, c) for (h, u, n, s), c in sites.items()])
+            conn.executemany(
+                "INSERT INTO ips VALUES (?,?,?,?,?,?) ON CONFLICT(user_id, ip, node_id) "
+                "DO UPDATE SET last_seen = excluded.last_seen, conns = conns + excluded.conns",
+                [(u, i, n, v[0], v[1], v[2]) for (u, i, n), v in ips.items()])
+            conn.executemany(
+                "INSERT INTO clients VALUES (?,?,?,?,?,?) ON CONFLICT(user_id, user_agent, ip) "
+                "DO UPDATE SET last_seen = excluded.last_seen, count = count + excluded.count",
+                [(u, a, i, v[0], v[1], v[2]) for (u, a, i), v in clients.items()])
+            if purge:
+                conn.execute("DELETE FROM traffic WHERE hour < ?", (_hour(cutoff),))
+                conn.execute("DELETE FROM sites WHERE hour < ?", (_hour(cutoff),))
+                conn.execute("DELETE FROM ips WHERE last_seen < ?", (cutoff.isoformat(timespec="seconds"),))
+                conn.execute("DELETE FROM clients WHERE last_seen < ?", (cutoff.isoformat(timespec="seconds"),))
+                conn.execute("DELETE FROM names WHERE checked < ?", (cutoff.isoformat(timespec="seconds"),))
+    finally:
+        conn.close()
+
+
+def delete_user(user_id: int, path: str = None):
+    """Forget a deleted user's activity, so a later user with the same id starts clean."""
+    with _lock:
+        _recent.pop(user_id, None)
+        for store in (_traffic, _sites):
+            for key in [k for k in store if k[1] == user_id]:
+                del store[key]
+        for store in (_ips, _clients):
+            for key in [k for k in store if k[0] == user_id]:
+                del store[key]
+    conn = connect(path)
+    try:
+        with conn:
+            for table in ("traffic", "sites", "ips", "clients"):
+                conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
+    finally:
+        conn.close()
+
+
+# --- IP address -> the service it belongs to ------------------------------------------------
+# Many apps (V2Box and others in TUN mode) send IPs instead of names, so known ranges get a label.
+
+_OWNERS = {
+    # shared by Instagram, WhatsApp, Messenger and Facebook: the address alone does not say which app
+    "Meta (shared servers)": [
+        "31.13.24.0/21", "31.13.64.0/18", "45.64.40.0/22", "57.144.0.0/14", "66.220.144.0/20",
+        "69.63.176.0/20", "69.171.224.0/19", "74.119.76.0/22", "102.132.96.0/20", "103.4.96.0/22",
+        "129.134.0.0/16", "147.75.208.0/20", "157.240.0.0/16", "163.70.128.0/17", "173.252.64.0/18",
+        "179.60.192.0/22", "185.60.216.0/22", "185.89.216.0/22", "204.15.20.0/22",
+        "2a03:2880::/32", "2620:0:1c00::/40"],
+    "Telegram": [
+        "91.105.192.0/23", "91.108.4.0/22", "91.108.8.0/21", "91.108.16.0/21", "91.108.56.0/22",
+        "95.161.64.0/20", "149.154.160.0/20", "185.76.151.0/24", "2001:67c:4e8::/48", "2001:b28:f23c::/46"],
+    "Google / YouTube": [
+        "8.8.4.0/24", "8.8.8.0/24", "64.233.160.0/19", "66.102.0.0/20", "66.249.64.0/19", "74.125.0.0/16",
+        "108.177.0.0/17", "142.250.0.0/15", "172.217.0.0/16", "172.253.0.0/16", "173.194.0.0/16",
+        "209.85.128.0/17", "216.58.192.0/19", "216.239.32.0/19",
+        "2001:4860::/32", "2404:6800::/32", "2607:f8b0::/32", "2a00:1450::/32"],
+    "Cloudflare DNS (1.1.1.1)": ["1.0.0.0/24", "1.1.1.0/24", "2606:4700:4700::/48"],
+    # a site that hides behind Cloudflare: the address does not say which one
+    "Site behind Cloudflare": [
+        "104.16.0.0/13", "104.24.0.0/14", "162.158.0.0/15", "172.64.0.0/13",
+        "188.114.96.0/20", "2606:4700::/32", "2803:f800::/32"],
+    "Apple": ["17.0.0.0/8", "2620:149::/32", "2a01:b740::/32"],
+    "Microsoft / Azure": ["13.64.0.0/11", "20.0.0.0/8", "40.64.0.0/10", "52.96.0.0/12", "2603:1000::/24"],
+    "GitHub": ["140.82.112.0/20", "185.199.108.0/22", "192.30.252.0/22"],
+    "X (Twitter)": ["104.244.40.0/21", "69.195.160.0/19"],
+}
+_OWNER_NETS = [(ipaddress.ip_network(net), name) for name, nets in _OWNERS.items() for net in nets]
+_DOMAIN_OWNERS = [
+    # only the Facebook site/app itself; graph/gateway/edge-* .facebook.com serve every Meta app
+    (("www.facebook.com", "m.facebook.com", "web.facebook.com", "mbasic.facebook.com",
+      "touch.facebook.com", "fb.com"), "Facebook"),
+    (("messenger.com",), "Messenger"),
+    (("instagram.com", "cdninstagram.com"), "Instagram"),
+    (("whatsapp.net", "whatsapp.com"), "WhatsApp"),
+    (("threads.net", "threads.com"), "Threads"),
+    (("facebook.com", "fbcdn.net", "facebook.net", "fbsbx.com"), "Meta (shared servers)"),
+    (("telegram.org", "t.me", "telegram.me", "tdesktop.com", "telesco.pe"), "Telegram"),
+    (("youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "ggpht.com"), "YouTube"),
+    (("google.com", "gstatic.com", "googleapis.com", "googleusercontent.com", "gvt1.com", "gvt2.com"), "Google"),
+    (("tiktok.com", "tiktokcdn.com", "tiktokv.com", "byteoversea.com", "ibytedtos.com"), "TikTok"),
+    (("twitter.com", "x.com", "twimg.com"), "X (Twitter)"),
+    (("apple.com", "icloud.com", "mzstatic.com", "apple-dns.net"), "Apple"),
+    (("netflix.com", "nflxvideo.net", "nflximg.net"), "Netflix"),
+    (("spotify.com", "scdn.co", "spotifycdn.com"), "Spotify"),
+    (("snapchat.com", "sc-cdn.net", "snapkit.com"), "Snapchat"),
+    (("discord.com", "discord.gg", "discordapp.com", "discordapp.net"), "Discord"),
+    (("openai.com", "chatgpt.com", "oaiusercontent.com"), "ChatGPT"),
+    (("github.com", "githubusercontent.com"), "GitHub"),
+    (("one.one.one.one", "cloudflare-dns.com"), "Cloudflare DNS (1.1.1.1)"),
+    (("dns.google",), "Google DNS (8.8.8.8)"),
+]
+
+
+# reverse DNS names of addresses tell Meta's services apart (instagram-p3-shv-01-fra3.fbcdn.net ...)
+_NAME_OWNERS = [
+    (("instagram", "edge-ig-", "-ig-"), "Instagram"),
+    (("whatsapp", "-wa-"), "WhatsApp"),
+    (("messenger",), "Messenger"),
+    # edge-star, edge-dgw, edge-mqtt, graph ... are used by every Meta app, not only Facebook
+    (("facebook.com", "fbcdn.net", "facebook.net"), "Meta (shared servers)"),
+    (("1e100.net",), "Google / YouTube"),
+    (("telegram",), "Telegram"),
+    (("amazonaws.com",), "Site on Amazon AWS"),
+    (("googleusercontent.com",), "Site on Google Cloud"),
+]
+
+
+def name_owner(name: str) -> str:
+    low = (name or "").lower()
+    for needles, owner in _NAME_OWNERS:
+        if any(n in low for n in needles):
+            return owner
+    return ""
+
+
+def host_owner(host: str, name: str = "") -> str:
+    """The service a site or address belongs to: from the address's reverse DNS name when it tells,
+    else from the ranges and domains above ('' if unknown)."""
+    by_name = name_owner(name)
+    if by_name:
+        return by_name
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        for suffixes, owner in _DOMAIN_OWNERS:
+            if any(host == s or host.endswith("." + s) for s in suffixes):
+                # instagram.ftia13-1.fna.fbcdn.net: the name itself can say the app
+                return (name_owner(host) or owner) if owner == META else owner
+        return ""
+    for net, name in _OWNER_NETS:
+        if ip.version == net.version and ip in net:
+            return name
+    return ""
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _reverse(ip: str) -> str:
+    import socket
+    try:
+        return socket.gethostbyaddr(ip)[0].lower()
+    except Exception:
+        return ""
+
+
+def resolve_names(path: str = None, limit: int = 120):
+    """Look up the reverse DNS name of addresses seen in the last hours (once per address and
+    retention period), in the background, so the API stays fast."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    conn = connect(path)
+    try:
+        since = _hour(_now() - timedelta(hours=6))
+        todo = [h for (h,) in conn.execute(
+            "SELECT DISTINCT host FROM sites WHERE hour >= ? AND host NOT IN (SELECT ip FROM names) "
+            (since, limit * 4)) if _is_ip(h)][:limit]
+        if not todo:
+            return
+        pool = ThreadPoolExecutor(max_workers=8)
+        futures = {pool.submit(_reverse, ip): ip for ip in todo}
+        done, _ = wait(futures, timeout=40)
+        pool.shutdown(wait=False, cancel_futures=True)
+        stamp = _now().isoformat(timespec="seconds")
+        rows = [(futures[f], f.result(), stamp) for f in done]
+        with conn:
+            conn.executemany("INSERT OR REPLACE INTO names VALUES (?,?,?)", rows)
+    finally:
+        conn.close()
+
+
+META = "Meta (shared servers)"
+
+
+def _short_domain(host: str) -> str:
+    parts = host.split(".")
+    if _is_ip(host) or len(parts) <= 2:
+        return host
+    two = ".".join(parts[-2:])
+    # example.co.uk, example.com.tr ...
+    if len(parts[-2]) <= 3 and len(parts[-1]) == 2 and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return two
+
+
+def service_label(host: str, name: str = "") -> str:
+    """The service shown for an address: known service, else the site's domain, else "Other"
+    (the reverse name of an unknown IP is mostly the hosting company, not the site)."""
+    return host_owner(host, name) or ("" if _is_ip(host) else _short_domain(host)) or "Other"
+
+
+def usage_by_service(traffic_rows, site_rows) -> list:
+    """Estimated upload/download per service: each hour's real traffic on a node is shared out by
+    the number of connections to each service in that hour on that node. Xray counts bytes per
+    user only, so this is an estimate (one video connection can carry more than a hundred chats)."""
+    conns: Dict[Tuple[str, int], Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for hour, node_id, host, c, name in site_rows:
+        conns[(hour, node_id)][service_label(host, name or "")] += c
+    usage: Dict[str, list] = defaultdict(lambda: [0.0, 0.0, 0])
+    for hour, node_id, up, down in traffic_rows:
+        shares = conns.get((hour, node_id))
+        if not shares:
+            item = usage["Other"]
+            item[0] += up
+            item[1] += down
+            continue
+        total = sum(shares.values())
+        for service, c in shares.items():
+            item = usage[service]
+            item[0] += up * c / total
+            item[1] += down * c / total
+    for (hour, node_id), shares in conns.items():
+        for service, c in shares.items():
+            usage[service][2] += c
+    rows = [{"service": k, "up": int(v[0]), "down": int(v[1]), "conns": v[2]} for k, v in usage.items()]
+    rows.sort(key=lambda r: r["up"] + r["down"], reverse=True)
+    return rows[:60]
+
+
+def using_now(user_id: int, names: Dict[str, str], now: Optional[datetime] = None) -> list:
+    """What the user has been using in the last NOW_MINUTES minutes, by service, busiest first."""
+    now = now or _now()
+    since = now - timedelta(minutes=NOW_MINUTES)
+    with _lock:
+        hosts = [(h, v[0], v[1]) for h, v in _recent.get(user_id, {}).items() if v[0] >= since]
+    services: Dict[str, list] = {}
+    for host, last, conns in hosts:
+        label = service_label(host, names.get(host, ""))
+        item = services.setdefault(label, [last, 0])
+        item[0] = max(item[0], last)
+        item[1] += conns
+    return [{"service": k, "last_seen": v[0].isoformat(timespec="seconds"), "conns": v[1]}
+            for k, v in sorted(services.items(), key=lambda kv: (kv[0] == "Other", -kv[1][1]))][:12]
+
+
+# --- user agent -> app and operating system --------------------------------------------------
+
+_APPS = [
+    (r"^v2rayNG", "v2rayNG", "Android"),
+    (r"^v2rayN/", "v2rayN", "Desktop"),
+    (r"^V2Box", "V2Box", None),
+    (r"^Happ", "Happ", None),
+    (r"^[Ss]treisand", "Streisand", "iOS"),
+    (r"^Shadowrocket", "Shadowrocket", "iOS"),
+    (r"^[Hh]iddify", "Hiddify", None),
+    (r"^SFA", "sing-box", "Android"),
+    (r"^SFI", "sing-box", "iOS"),
+    (r"^SFM", "sing-box", "macOS"),
+    (r"^SFT", "sing-box", "tvOS"),
+    (r"^sing-box", "sing-box", None),
+    (r"^[Kk]aring", "Karing", None),
+    (r"^NekoBox", "NekoBox", "Android"),
+    (r"^[Nn]eko[Rr]ay", "NekoRay", "Desktop"),
+    (r"^FlClash", "FlClash", None),
+    (r"^[Cc]lash[-_ ]?[Mm]eta[-_ ]?for[-_ ]?[Aa]ndroid|^ClashForAndroid", "Clash", "Android"),
+    (r"^[Cc]lash[-_ ]?[Vv]erge|^[Cc]lash[-_ ]?for[-_ ]?[Ww]indows|^[Cc]lash[Xx]", "Clash", "Desktop"),
+    (r"^[Cc]lash|^[Mm]ihomo|^[Ss]tash", "Clash", None),
+    (r"^v2ray[Tt]un", "v2rayTun", None),
+    (r"^[Nn]apsternet|^NPV", "NapsternetV", None),
+    (r"^[Oo]utline", "Outline", None),
+    (r"^(facebookexternalhit|TelegramBot|WhatsApp|Twitterbot|Slackbot)", "Link preview", "Bot"),
+    (r"^Mozilla/", "Browser", None),
+]
+_OS = [
+    (r"android", "Android"),
+    (r"iphone|ipad|ios", "iOS"),
+    (r"windows|win64|win32", "Windows"),
+    (r"mac ?os|macintosh|darwin", "macOS"),
+    (r"linux", "Linux"),
+]
+
+
+def parse_client(user_agent: str) -> Tuple[str, str]:
+    ua = (user_agent or "").strip()
+    if not ua:
+        return "", ""
+    app, os_name = ua.split("/")[0].split(" ")[0][:40], None
+    for pattern, name, fixed_os in _APPS:
+        if re.match(pattern, ua):
+            app, os_name = name, fixed_os
+            break
+    if not os_name:
+        low = ua.lower()
+        for pattern, name in _OS:
+            if re.search(pattern, low):
+                os_name = name
+                break
+    return app, os_name or ""
+
+
+# --- reading the cores' logs ------------------------------------------------------------------
+
+_readers: Dict[int, Tuple[object, threading.Thread]] = {}
+
+
+def _source_alive(node_id: int, source) -> bool:
+    from app import xray
+    if node_id == MAIN_CORE:
+        return xray.core is source and xray.core.started
+    node = xray.nodes.get(node_id)
+    return node is source and node.connected
+
+
+def _read(node_id: int, source):
+    try:
+        with source.get_logs() as buf:
+            while _source_alive(node_id, source):
+                chunk = []
+                while buf:
+                    chunk.append(buf.popleft())
+                if chunk:
+                    add_access_lines(node_id, "\n".join(chunk))
+                time.sleep(0.5)
+    except Exception as exc:  # node gone or log stream broken; ensure_readers starts a new one
+        logger.debug(f"activity log reader for node {node_id} stopped: {exc}")
+
+
+def ensure_readers():
+    """Keep one log reader per running core (main core + connected nodes)."""
+    from app import xray
+    sources = {}
+    if xray.core.started:
+        sources[MAIN_CORE] = xray.core
+    for node_id, node in list(xray.nodes.items()):
+        if node.connected:
+            sources[node_id] = node
+    for node_id, source in sources.items():
+        current = _readers.get(node_id)
+        if current and current[0] is source and current[1].is_alive():
+            continue
+        thread = threading.Thread(target=_read, args=(node_id, source), daemon=True,
+                                  name=f"activity-log-{node_id}")
+        _readers[node_id] = (source, thread)
+        thread.start()
+
+
+# --- queries for the API ----------------------------------------------------------------------
+
+def user_activity(user_id: int, since: datetime, until: datetime, created_at: Optional[datetime] = None,
+                  path: str = None, now: Optional[datetime] = None, last_user_agent: str = "",
+                  last_sub_update: Optional[datetime] = None) -> dict:
+    flush(path)
+    oldest = (now or _now()) - timedelta(days=USER_ACTIVITY_DAYS)
+    if since < oldest:
+        since = oldest
+    if created_at and since < created_at:
+        since = created_at
+    h_since, h_until = _hour(since), _hour(until)
+    s_since, s_until = since.isoformat(timespec="seconds"), until.isoformat(timespec="seconds")
+    conn = connect(path)
+    try:
+        traffic = [
+            {"hour": h, "node_id": n, "up": u, "down": d}
+            for h, n, u, d in conn.execute(
+                "SELECT hour, node_id, up, down FROM traffic WHERE user_id = ? AND hour BETWEEN ? AND ? "
+                "ORDER BY hour", (user_id, h_since, h_until))]
+        sites = [
+            {"host": h, "name": n or "", "owner": host_owner(h, n), "conns": c, "first_hour": f, "last_hour": la,
+             "nodes": sorted({int(x) for x in ns.split(",")})}
+            for h, c, f, la, ns, n in conn.execute(
+                "SELECT s.host, SUM(s.conns), MIN(s.hour), MAX(s.hour), GROUP_CONCAT(DISTINCT s.node_id), "
+                "(SELECT name FROM names WHERE ip = s.host) FROM sites s "
+                "WHERE s.user_id = ? AND s.hour BETWEEN ? AND ? GROUP BY s.host ORDER BY SUM(s.conns) DESC LIMIT 500",
+                (user_id, h_since, h_until))]
+        ips = [
+            {"ip": i, "node_id": n, "first_seen": f, "last_seen": la, "conns": c}
+            for i, n, f, la, c in conn.execute(
+                "SELECT ip, node_id, first_seen, last_seen, conns FROM ips WHERE user_id = ? "
+                "AND last_seen >= ? AND first_seen <= ? ORDER BY last_seen DESC LIMIT 300",
+                (user_id, s_since, s_until))]
+        clients = []
+        for a, i, f, la, c in conn.execute(
+                "SELECT user_agent, ip, first_seen, last_seen, count FROM clients WHERE user_id = ? "
+                "AND last_seen >= ? AND first_seen <= ? ORDER BY last_seen DESC LIMIT 200",
+                (user_id, s_since, s_until)):
+            app, os_name = parse_client(a)
+            clients.append({"user_agent": a, "app": app, "os": os_name, "ip": i,
+                            "first_seen": f, "last_seen": la, "count": c})
+        # the panel itself keeps the last subscription update (from before the log was on, too)
+        if last_user_agent and last_sub_update and not any(x["user_agent"] == last_user_agent for x in clients):
+            app, os_name = parse_client(last_user_agent)
+            stamp = last_sub_update.isoformat(timespec="seconds")
+            clients.append({"user_agent": last_user_agent, "app": app, "os": os_name, "ip": "",
+                            "first_seen": stamp, "last_seen": stamp, "count": 1})
+        with _lock:
+            recent_hosts = list(_recent.get(user_id, {}))
+        names = {}
+        for i in range(0, len(recent_hosts), 400):
+            chunk = recent_hosts[i:i + 400]
+            names.update(conn.execute(
+                f"SELECT ip, name FROM names WHERE ip IN ({','.join('?' * len(chunk))})", chunk).fetchall())
+        now_list = using_now(user_id, names, now)
+        usage = usage_by_service(
+            [(r["hour"], r["node_id"], r["up"], r["down"]) for r in traffic],
+            conn.execute(
+                "SELECT s.hour, s.node_id, s.host, s.conns, (SELECT name FROM names WHERE ip = s.host) FROM sites s "
+                "WHERE s.user_id = ? AND s.hour BETWEEN ? AND ?", (user_id, h_since, h_until)).fetchall())
+    finally:
+        conn.close()
+    return {"enabled": ENABLED, "days": USER_ACTIVITY_DAYS, "since": s_since, "until": s_until,
+            "traffic": traffic, "sites": sites, "ips": ips, "clients": clients,
+            "now": now_list, "usage": usage, "now_minutes": NOW_MINUTES, "server_time": (now or _now()).isoformat(timespec="seconds")}
